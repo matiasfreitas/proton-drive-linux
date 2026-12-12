@@ -46,13 +46,14 @@ export type VfsReason =
     | 'different-disk'
     | 'moving'
     | 'move-failed'
+    | 'storage-unavailable'
     | null;
 
 export interface VfsStatus {
     mode: 'virtual' | 'plain';
     mounted: boolean;
     reason: VfsReason;
-    error?: string; // why the move stopped, with move-failed
+    error?: string; // why the move stopped or the storage is unavailable
     move?: DriveMove; // a move that stopped, and what can be done about it (POST /drive/move on the control socket)
 }
 
@@ -63,7 +64,7 @@ export type DriveMoveAction = 'finish' | 'move-back' | 'retry';
 // A move that stopped: a relocation of the sync folder, or files moving between the sync folder and the drive's store
 // (from and to are the folders the files are moving between), with the error and the actions available now
 export interface DriveMove {
-    kind: 'relocation' | 'layout';
+    kind: 'relocation' | 'layout' | 'storage';
     from: string;
     to: string;
     error: string | null;
@@ -99,6 +100,8 @@ type HelperProcess = Pick<ReturnType<typeof Bun.spawn>, 'exited' | 'exitCode' | 
 export interface VfsSupervisorOptions {
     mountpoint: string;
     backingDir: string;
+    // A custom storage disk can disappear between launches or while the mount point is being readied.
+    checkBacking?: () => void;
     appDir: string; // the drive must never mount over it, or over a folder holding it
     socketPath: string;
     helperPath: string;
@@ -180,6 +183,8 @@ export function notMountableReason(status: VfsStatus): string {
             return "The virtual drive can't run: the Proton Drive folder is on another disk than the app's data";
         case 'moving':
             return 'Proton Drive is busy moving files';
+        case 'storage-unavailable':
+            return status.error ?? 'Reconnect the storage disk and restart Proton Drive';
         case 'move-failed':
             return `Moving the files failed: ${status.error ?? 'unknown error'}${status.move ? ` (what can be done: ${status.move.actions.join(', ')})` : ''}`;
         default:
@@ -250,6 +255,8 @@ async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boo
     }
 }
 
+class StorageUnavailable extends Error {}
+
 export class VfsSupervisor {
     private readonly timing: VfsTiming;
     private readonly spawn: typeof Bun.spawn;
@@ -263,9 +270,9 @@ export class VfsSupervisor {
     private helperLogFrom = 0;
     // Whether the helper knows --shared-work: one that refused it runs without, Shared with me read-only (#656)
     private sharedWorkKnown = true;
-    private state: { mounted: boolean; reason: VfsReason } = { mounted: false, reason: 'starting' };
+    private state: Pick<VfsStatus, 'mounted' | 'reason' | 'error'> = { mounted: false, reason: 'starting' };
 
-    private setState(next: { mounted: boolean; reason: VfsReason }): void {
+    private setState(next: typeof this.state): void {
         const was = this.state.mounted;
         this.state = next;
         if (next.mounted !== was) {
@@ -421,6 +428,14 @@ export class VfsSupervisor {
         return null;
     }
 
+    private checkBacking(): void {
+        try {
+            this.opts.checkBacking?.();
+        } catch (error) {
+            throw new StorageUnavailable(messageOf(error));
+        }
+    }
+
     // Answers why the drive can't be mounted, or null when the mount point is ready: free of mounts, a folder, empty
     private async prepare(): Promise<string | null> {
         const overlap = this.overlapsAppFiles();
@@ -446,6 +461,7 @@ export class VfsSupervisor {
         for (let round = 0; round < 3 && strays.length > 0; round++) {
             for (const name of strays) {
                 const full = path.join(mountpoint, name);
+                this.checkBacking();
                 try {
                     await this.opts.mergeStray(full);
                 } catch (err) {
@@ -464,8 +480,16 @@ export class VfsSupervisor {
         this.setState({ mounted: false, reason: 'starting' });
         let refusal: string | null;
         try {
+            this.checkBacking();
             refusal = await this.prepare();
+            if (!refusal) this.checkBacking();
         } catch (err) {
+            if (err instanceof StorageUnavailable) {
+                this.logger.error(err.message);
+                this.setState({ mounted: false, reason: 'storage-unavailable', error: err.message });
+                this.restoreReadOnly();
+                return err.message;
+            }
             refusal = `Could not ready ${this.opts.mountpoint}: ${messageOf(err)}`;
         }
         if (refusal) {

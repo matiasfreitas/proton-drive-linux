@@ -41,6 +41,7 @@ import { PIN_ROOT_ON_FIRST_SYNC } from './availabilityMigration';
 import { createLocalConflictCopy, formatConflictFileName, formatNotFullyWrittenName } from './conflictResolver';
 import { isTransient, permanentRefusal, unmappedApiCode } from './remoteErrors';
 import { homeTrash, type MoveToDesktopTrash } from './desktopTrash';
+import { BACKING_DIR, BACKING_DIR_MOVING, storageProblem } from './backingStorage';
 import { readDriveLayout } from './driveMode';
 import { LAYOUT_MOVING, type MoveSeams, relocateFiles, SYNC_DIR_MOVING } from './layoutMigration';
 import { DriveOpError, type VfsEntry } from './driveOps';
@@ -711,7 +712,10 @@ export class ProtonDriveSyncEngine {
     // Where the engine keeps files: the backing store in the virtual layout, the sync folder otherwise.
     // User-facing code (status, GUI, CLI paths) keeps using the sync folder.
     localRoot(): string {
-        return this.inBackingStore() && this.options.backingDir ? this.options.backingDir : this.stateDb.getSettings().syncDir;
+        if (this.inBackingStore() && this.options.backingDir) {
+            return this.stateDb.getMeta(BACKING_DIR) ?? this.options.backingDir;
+        }
+        return this.stateDb.getSettings().syncDir;
     }
 
     // The path on disk of an item of the local root. Every path made from a record's, the remote index's or Proton
@@ -1340,7 +1344,13 @@ export class ProtonDriveSyncEngine {
         if (this.held) {
             return true;
         }
-        const marker = [LAYOUT_MOVING, SYNC_DIR_MOVING].find((key) => this.stateDb.getMeta(key) !== null) ?? null;
+        const unavailable = storageProblem(this.stateDb);
+        if (unavailable) {
+            this.state = 'error';
+            this.lastError = unavailable;
+            return true;
+        }
+        const marker = [LAYOUT_MOVING, SYNC_DIR_MOVING, BACKING_DIR_MOVING].find((key) => this.stateDb.getMeta(key) !== null) ?? null;
         if (marker !== null && marker !== this.markerSeen) {
             this.logger.warn(`Proton Drive is moving files (${marker} is set): not syncing until the Proton Drive app finishes the move`);
         }
@@ -1362,6 +1372,7 @@ export class ProtonDriveSyncEngine {
     // there) is the user deleting those items, as ever. The hold is saved (meta FILES_HOLD), so it outlives a restart.
     // Looked at each time, afresh with `fresh` (a sync pass), else at most once a second (see stillMissing); said once.
     private filesGone(fresh = false): boolean {
+        if (storageProblem(this.stateDb)) return true;
         const root = this.localRoot();
         this.resumeSavedHold(root);
         if (this.filesHold !== null && this.filesHold.root !== root) {
@@ -2957,7 +2968,7 @@ export class ProtonDriveSyncEngine {
                         current.totalBytes = totalBytes;
                     }
                 },
-                beforePlacing,
+                beforePlacing: async () => (!beforePlacing || await beforePlacing()) && !storageProblem(this.stateDb),
                 noReplace: opts.noReplace,
             });
             if (result.status === 'skipped-changed') {
@@ -3276,6 +3287,9 @@ export class ProtonDriveSyncEngine {
     }
 
     private async trashRemoteNodeForDeletedLocal(relPath: string, remoteNode: NodeEntity): Promise<void> {
+        // Storage can disappear while a cloud listing is in flight. Its absence is never a local deletion.
+        if (storageProblem(this.stateDb)) return;
+        if (this.stateDb.getMeta(BACKING_DIR) !== null && this.localItemExists(relPath)) return;
         try {
             for await (const res of this.sdk.trashNodes([remoteNode])) {
                 if (!res.ok && !(await this.alreadyTrashed(remoteNode.uid, res.error))) {
@@ -3490,6 +3504,9 @@ export class ProtonDriveSyncEngine {
 
     // Several locally deleted items in one trash call; each one that went loses its records and its index entries.
     private async trashRemoteNodesForDeletedLocal(items: Array<{ relPath: string; node: NodeEntity }>): Promise<void> {
+        if (storageProblem(this.stateDb)) return;
+        // A batch can span several awaited lookups. The disk may have returned after an earlier lookup missed.
+        if (this.stateDb.getMeta(BACKING_DIR) !== null && items.some(({ relPath }) => this.localItemExists(relPath))) return;
         const byUid = new Map(items.map((item) => [item.node.uid, item]));
         try {
             for await (const res of this.sdk.trashNodes(items.map((item) => item.node))) {
@@ -3525,6 +3542,10 @@ export class ProtonDriveSyncEngine {
     // synced, which the next look at it takes to the cloud. Checked and written with nothing able to run in between.
     // Says whether it wrote the record.
     private recordSynced(item: Omit<SyncedItemRecord, 'updatedAt'>, since: number): boolean {
+        // A transfer can finish after the storage disk went away. Never record a file on a different disk or
+        // signal a concurrent user deletion to the upload's caller.
+        const unavailable = storageProblem(this.stateDb);
+        if (unavailable) throw new Error(unavailable);
         const relPath = item.localRelPath;
         for (const takenAway of this.runningRemovals) {
             if (isTakenAway(takenAway, relPath)) {
@@ -6331,6 +6352,8 @@ export class ProtonDriveSyncEngine {
     ): Promise<boolean> {
         this.recoverLocalMove();
         const stillThere = () => {
+            const unavailable = storageProblem(this.stateDb);
+            if (unavailable) throw new DriveOpError('EIO', unavailable);
             if (this.hydratableEntry(rel).uid !== node.uid) {
                 throw new DriveOpError('ENOENT', `Not in Proton Drive: ${rel}`);
             }

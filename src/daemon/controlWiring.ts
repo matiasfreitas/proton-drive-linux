@@ -3,7 +3,7 @@ import type { ProtonDriveSyncEngine } from '../sync/syncEngine';
 import type { SyncStateDatabase } from '../sync/syncStateDb';
 import type { ControlServerOptions } from './controlServer';
 import type { DriveController } from './driveController';
-import { driveSettings } from './settingsRoute';
+import { driveSettings, type SettingsRouteDeps } from './settingsRoute';
 import { statesOnlyWhileMounted } from './fileManagerRoutes';
 
 // What the daemon gives the control socket: the routes that change things, reachable only there, never through the
@@ -21,7 +21,7 @@ export function controlServerOptions(deps: {
             | 'itemStates'
             | 'stateEvents'
         >;
-    drive: Pick<DriveController, 'mountAgain' | 'resolveMove' | 'relocate' | 'setVirtualDriveWanted' | 'status'>;
+    drive: SettingsRouteDeps['drive'] & Pick<DriveController, 'mountAgain' | 'resolveMove'>;
     stateDb: SyncStateDatabase;
     signIn: NonNullable<ControlServerOptions['login']>;
     signOut: NonNullable<ControlServerOptions['logout']>;

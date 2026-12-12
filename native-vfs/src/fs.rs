@@ -49,28 +49,33 @@ pub struct DriveFs {
 impl DriveFs {
     /// `shared_cache`: where the daemon downloads the Shared with me folder's opened files (#629); without it, nothing
     /// there opens.
-    pub fn new(backing: PathBuf, daemon: DaemonClient, shared_cache: Option<PathBuf>, shared_work: Option<PathBuf>) -> Self {
-        let room = LocalRoom::of_disk(backing.clone());
+    pub fn new(backing: &Path, daemon: DaemonClient, shared_cache: Option<PathBuf>, shared_work: Option<PathBuf>) -> std::io::Result<Self> {
         // Posted on a client of their own: nothing of the listings' backoff applies to them
         let poster = daemon.on_same_socket();
         let notices = Notices::start(move |notice| poster.notify(notice.route(), notice.body()));
-        report_refusals(&room, &notices);
-        let drive = DriveFs::with_room(backing, daemon, room, notices);
+        let drive = DriveFs::with_room(backing, daemon, None, notices)?;
+        report_refusals(&drive.state.room, &drive.state.notices);
         if let Some(dir) = shared_work {
             let _ = drive.state.shared_work.set(dir);
         }
         if let Some(dir) = shared_cache {
             let _ = drive.state.shared_cache.set(dir);
         }
-        drive
+        Ok(drive)
     }
 
-    /// A drive whose guard on the system disk is `room`, and which tells the daemon of writes through `notices` (a
-    /// test's, with its own reading of the disk and its own record of the notices).
-    fn with_room(backing: PathBuf, daemon: DaemonClient, room: LocalRoom, notices: Arc<Notices>) -> Self {
+    /// Tests can supply their own reading of free space and record of the notices.
+    fn with_room(backing: &Path, daemon: DaemonClient, room: Option<LocalRoom>, notices: Arc<Notices>) -> std::io::Result<Self> {
+        // Pin the original directory for the lifetime of the mount and its worker threads. If storage disappears,
+        // even a recursive mkdir for an online-only folder must never recreate the store or write to a replacement.
+        // The trailing /. makes the root itself a directory for symlink_metadata and AT_SYMLINK_NOFOLLOW.
+        let root = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(backing)?;
+        let backing = PathBuf::from(format!("/proc/self/fd/{}/.", root.as_raw_fd()));
+        let room = room.unwrap_or_else(|| LocalRoom::of_disk(backing.clone()));
         let uid = unsafe { libc::getuid() };
         let (drops, dropped) = mpsc::channel();
         let state = Arc::new(State {
+            backing_dir: root,
             backing,
             daemon,
             inodes: Mutex::new(Inodes::new()),
@@ -100,9 +105,10 @@ impl DriveFs {
             shared_root: Mutex::new(None),
             shared_cache: OnceLock::new(),
             shared_work: OnceLock::new(),
+            shared_room: OnceLock::new(),
         });
         start_unlinker(Arc::downgrade(&state), dropped);
-        DriveFs { state }
+        Ok(DriveFs { state })
     }
 
     /// Keeps the account's storage up to date for statfs, on a thread of its own: statfs never waits on the daemon,
@@ -179,6 +185,7 @@ pub struct Mount {
 
 /// Shared with the threads that wait for the daemon.
 struct State {
+    backing_dir: File,
     backing: PathBuf,
     daemon: DaemonClient,
     inodes: Mutex<Inodes>,
@@ -227,6 +234,8 @@ struct State {
     /// Where the daemon keeps the working copies of edits of items shared with Editor access (#635); unset, the folder
     /// is read-only
     shared_work: OnceLock<PathBuf>,
+    /// A separate guard when edits of shared files and My files are on different disks.
+    shared_room: OnceLock<Option<LocalRoom>>,
 }
 
 /// Recently opened folders and their last-known child entries, bounded so deep walks don't grow without limit (#408).
@@ -1197,10 +1206,25 @@ impl State {
         self.notices.send(Notice::SharedClosed { token, path: rel.to_string(), refused });
     }
 
+    /// The daemon makes the working folder on demand, so compare devices at the first edit. On the same disk,
+    /// count both kinds of writes against the same reading of the space left.
+    fn working_room(&self) -> &LocalRoom {
+        let separate = self.shared_room.get_or_init(|| {
+            let work = self.shared_work.get()?;
+            if matches!((self.backing_dir.metadata(), work.metadata()), (Ok(a), Ok(b)) if a.dev() == b.dev()) {
+                return None;
+            }
+            let room = LocalRoom::of_disk(work.clone());
+            report_refusals(&room, &self.notices);
+            Some(room)
+        });
+        separate.as_ref().unwrap_or(&self.room)
+    }
+
     /// A write to a working copy, through the disk guard; one it refuses marks the copy cut short (#635)
     fn working_write(&self, fh: FileHandle, offset: u64, data: &[u8]) -> Result<(), Errno> {
         let Some(Handle::Working(working)) = self.handle(fh) else { return Err(Errno::EBADF) };
-        let written = self.write_within_room(&working.file, offset, data);
+        let written = Self::write_within_room(self.working_room(), &working.file, offset, data);
         if written == Err(Errno::ENOSPC) {
             working.refused.store(true, Ordering::SeqCst);
         }
@@ -1216,7 +1240,7 @@ impl State {
     /// A working copy's new size: growing it is the guard's to allow, as for a backing file (#295, #635)
     fn set_working_len(&self, file: &File, size: u64) -> std::io::Result<()> {
         let grows_by = growth(file.metadata()?.len(), 0, size);
-        self.room.allow(grows_by).map_err(|errno| std::io::Error::from_raw_os_error(errno.code()))?;
+        self.working_room().allow(grows_by).map_err(|errno| std::io::Error::from_raw_os_error(errno.code()))?;
         file.set_len(size)
     }
 
@@ -1646,10 +1670,10 @@ impl State {
     /// end, or into a hole), it is the guard's to allow (#295), and one it refuses writes nothing. An overwrite in
     /// place is never refused. A refusal for room, the guard's or the disk's, is marked in the file's write session.
     fn write_at(&self, ino: u64, file: &File, offset: u64, data: &[u8]) -> Result<(), Errno> {
-        self.noting_refusal(ino, self.write_within_room(file, offset, data))
+        self.noting_refusal(ino, Self::write_within_room(&self.room, file, offset, data))
     }
 
-    fn write_within_room(&self, file: &File, offset: u64, data: &[u8]) -> Result<(), Errno> {
+    fn write_within_room(room: &LocalRoom, file: &File, offset: u64, data: &[u8]) -> Result<(), Errno> {
         let meta = file.metadata()?;
         let old_len = meta.len();
         // A file opened to append takes every write at its end, whatever offset the kernel sent (pwrite(2) on Linux)
@@ -1657,7 +1681,7 @@ impl State {
         let at = if flags != -1 && flags & libc::O_APPEND != 0 { old_len } else { offset };
         let end = at.saturating_add(data.len() as u64);
         let holes = hole_bytes(&meta, at, end.min(old_len), seek_in(file));
-        self.room.allow(growth(old_len, at, data.len() as u64).saturating_add(holes))?;
+        room.allow(growth(old_len, at, data.len() as u64).saturating_add(holes))?;
         Ok(file.write_all_at(data, offset)?)
     }
 
@@ -3212,8 +3236,25 @@ mod tests {
         std::fs::create_dir_all(&backing).unwrap();
         std::fs::write(backing.join("a.txt"), b"hello").unwrap();
         let (daemon, room) = (DaemonClient::new(root.join("d.sock")), room_of(available).0);
-        let drive = DriveFs::with_room(backing.clone(), daemon, room, recording().0);
+        let drive = DriveFs::with_room(&backing, daemon, Some(room), recording().0).unwrap();
         (drive, root, backing.join("a.txt"))
+    }
+
+    #[test]
+    fn shared_edits_check_room_on_the_disk_holding_the_working_copy() {
+        let (drive, root, path) = guarded_drive("guard-shared-disk", 100 * GB);
+        let s = &drive.state;
+        // /proc is a second file system with zero available bytes. Only its free space is read.
+        // All writes, even if the guard fails, go to the test's temporary file.
+        s.shared_work.set(PathBuf::from("/proc")).unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        let working = Arc::new(Working { file, token: None, refused: AtomicFlag::new(false) });
+        let fh = s.add_handle(2, Handle::Working(working.clone()));
+        assert_eq!(s.room.allow(1), Ok(()));
+        assert_eq!(s.working_write(fh, 5, b"!"), Err(Errno::ENOSPC));
+        assert_eq!(s.set_working_len(&working.file, 6).unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(std::fs::read(path).unwrap(), b"hello");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -3540,8 +3581,8 @@ mod tests {
                     });
                 }
             });
-            let (room, (notices, sent)) = (LocalRoom::of_disk(backing.clone()), recording());
-            let drive = DriveFs::with_room(backing, DaemonClient::new(socket), room, notices);
+            let (notices, sent) = recording();
+            let drive = DriveFs::with_room(&backing, DaemonClient::new(socket), None, notices).unwrap();
             Gated { drive, root, listings, downloads, gate, notices: sent }
         }
 
@@ -3791,9 +3832,28 @@ mod tests {
         let gate = Arc::new((Mutex::new(true), Condvar::new()));
         let none = || Arc::new(AtomicUsize::new(0));
         let (backing, daemon, (notices, sent)) = (root.join("backing"), DaemonClient::new(socket), recording());
-        let room = room.unwrap_or_else(|| LocalRoom::of_disk(backing.clone()));
-        let drive = DriveFs::with_room(backing, daemon, room, notices);
+        let drive = DriveFs::with_room(&backing, daemon, room, notices).unwrap();
         Gated { drive, root, listings: none(), downloads: none(), gate, notices: sent }
+    }
+
+    // Saving in an online-only folder makes the missing parents, but must never rebuild the store on another disk.
+    #[test]
+    fn a_missing_backing_store_is_never_recreated_or_replaced() {
+        let g = scripted("store-gone", None, |_, _| {
+            (200, r#"{"entries":[{"name":"Docs","type":"folder","size":0,"mtimeMs":5}]}"#.into())
+        });
+        let s = &g.drive.state;
+        let store = g.root.join("backing");
+        let docs = Path::new("Docs");
+        assert!(std::fs::symlink_metadata(&s.backing).unwrap().is_dir());
+        s.backing_folder(docs).unwrap();
+        std::fs::remove_dir(store.join(docs)).unwrap();
+        std::fs::remove_dir(&store).unwrap();
+        assert!(s.backing_folder(docs).is_err());
+        assert!(!store.exists());
+        std::fs::create_dir(&store).unwrap();
+        assert!(s.backing_folder(docs).is_err());
+        assert!(!store.join(docs).exists());
     }
 
     // #64: write sessions. A daemon that takes anything, over a backing store holding a.txt ("hello"), with a guard

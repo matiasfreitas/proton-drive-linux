@@ -6,6 +6,10 @@ pre-release.
 
 ## [Unreleased]
 
+### Added
+
+- **Settings → Drive → Downloaded files → Change…** moves your virtual drive's downloaded and offline files to another folder or disk while keeping the drive in the same place in Files.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added
